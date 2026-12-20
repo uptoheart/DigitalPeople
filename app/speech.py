@@ -22,7 +22,10 @@ WAKE_WORDS = ("小黑小黑", "小嘿小嘿", "小黑小嘿", "小嘿小黑", "�
 WAKE_TOKENS = ("小黑", "小嘿", "晓黑")
 
 QUIT_WORDS = ("退下", "退出", "再见", "拜拜", "关闭小黑", "休息吧", "先这样", "不聊了")
-STRONG_QUIT_WORDS = ("关闭小黑", "退下", "休息吧", "不聊了", "先这样")
+
+BARGE_RMS = 420.0  # 打断判定的最低音量
+BARGE_MIN_SECONDS = 0.45  # 需要连续说话的时长
+BARGE_COOLDOWN = 0.8  # 两次打断之间的最短间隔
 
 CJK_SPACE = re.compile(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])")
 PUNCT = re.compile(r"[\s，。！？、,.!?；;：:…~～\"'“”‘’]")
@@ -200,6 +203,7 @@ class AudioWorker(QThread):
 
     wake_detected = pyqtSignal()
     utterance_ready = pyqtSignal(str)
+    speech_detected = pyqtSignal()
     listen_timeout = pyqtSignal()
     level_changed = pyqtSignal(float)
     status = pyqtSignal(str)
@@ -212,6 +216,9 @@ class AudioWorker(QThread):
         self._mode_lock = threading.Lock()
         self._running = True
         self._last_wake = 0.0
+        self._noise_floor = 180.0
+        self._barge_start = 0.0
+        self._last_barge = 0.0
 
     def set_mode(self, mode: str) -> None:
         with self._mode_lock:
@@ -257,7 +264,7 @@ class AudioWorker(QThread):
             return
 
         wake_rec = vosk.KaldiRecognizer(model, SAMPLE_RATE)
-        noise_floor = 180.0
+        noise_floor = self._noise_floor
         command_rec = None
         cmd_parts = []
         cmd_start = 0.0
@@ -269,9 +276,6 @@ class AudioWorker(QThread):
         try:
             while self._running:
                 mode = self.current_mode()
-                if mode == "idle":
-                    time.sleep(0.05)
-                    continue
                 try:
                     data, _overflow = stream.read(BLOCK_FRAMES)
                 except Exception as exc:  # pragma: no cover
@@ -283,12 +287,19 @@ class AudioWorker(QThread):
                 samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
                 rms = float(np.sqrt(np.mean(samples * samples))) if samples.size else 0.0
 
+                if mode == "idle":
+                    # 空闲（含朗读期间）仍持续采集音量：用于口型动画与打断检测。
+                    self.level_changed.emit(min(1.0, rms / 2600.0))
+                    self._track_barge_in(rms)
+                    continue
+
                 if mode == "wake":
                     if warmup > 0:
                         noise_floor = 0.85 * noise_floor + 0.15 * rms
                         warmup -= 1
                     elif rms < noise_floor * 1.6:
                         noise_floor = 0.99 * noise_floor + 0.01 * rms
+                    self._noise_floor = noise_floor
                     self.level_changed.emit(min(1.0, rms / 2600.0))
                     if wake_rec.AcceptWaveform(raw):
                         text = json.loads(wake_rec.Result()).get("text", "")
@@ -362,6 +373,24 @@ class AudioWorker(QThread):
                 stream.close()
             except Exception:
                 pass
+
+    def _track_barge_in(self, rms: float) -> None:
+        """空闲模式下检测持续说话，用于朗读期间的「打断」判断。"""
+        now = time.monotonic()
+        threshold = max(BARGE_RMS, self._noise_floor * 2.6)
+        if rms <= threshold:
+            self._barge_start = 0.0
+            return
+        if self._barge_start <= 0.0:
+            self._barge_start = now
+            return
+        if now - self._barge_start < BARGE_MIN_SECONDS:
+            return
+        self._barge_start = 0.0
+        if now - self._last_barge < BARGE_COOLDOWN:
+            return
+        self._last_barge = now
+        self.speech_detected.emit()
 
     def _check_wake(self, text: str) -> bool:
         if not text or not is_wake_phrase(text):

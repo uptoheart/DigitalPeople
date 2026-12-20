@@ -23,6 +23,7 @@ DigitalPeople/
 │  ├─ llm.py                OpenAI 兼容大模型客户端（chat / test_provider）
 │  ├─ speech.py             语音：唤醒检测、语音识别线程、朗读线程
 │  ├─ avatar.py             数字人形象：QPainter 实时绘制 + 帧动画
+│  ├─ intent.py             本地指令意图：时间/日期/帮助/打开配置，走规则不调大模型
 │  ├─ window.py             主窗口：形象、字幕、输入栏、状态机
 │  ├─ dialogs.py            大模型配置 / 智能体配置对话框
 │  └─ tray.py               任务栏托盘图标与右键菜单
@@ -52,6 +53,9 @@ DigitalPeople/
    AudioWorker：
    - sounddevice 以 16kHz / 16bit / 单声道采集，每 100ms（1600 帧）一块；
    - 用 numpy 算 RMS 做音量与噪声底（noise_floor）自适应，用于静音判定与波形动画；
+   - idle 模式也持续读取音频（只算音量、不识别），用于朗读期间检测「打断」；
+     连续说话超过 0.45 秒且音量高于噪声底 2.6 倍即发 speech_detected，
+     窗口收到后立刻停止朗读并转入倾听；
    - 「唤醒模式 wake」用 Vosk KaldiRecognizer 持续识别，命中唤醒词即发 wake_detected；
    - 「采集模式 command」新建识别器累积分片结果，靠「说话开始 + 0.85s 静音」或
      「最长 20s / 15s 无语音」收尾，拼成整句发 utterance_ready；
@@ -126,6 +130,7 @@ AudioWorker.run() 识别出唤醒词
 utterance_ready(text) / 回车输入
   → window._handle_user_text(text)
       命中唤醒词 → wake()；命中退下词 → _goodbye()
+      命中本地意图 match_intent() → _reply_local()（不走大模型，立即朗读）
       否则：_busy=True、avatar=thinking、history 追加 user
   → threading.Thread(_llm_worker)
       → llm.chat(cfg, messages)
@@ -180,7 +185,10 @@ utterance_ready(text) / 回车输入
    - 唤醒：对着麦克风说「小黑小黑」，或左键单击任务栏托盘图标，或点主窗口形象；
    - 提问：唤醒后直接说话；也可以点麦克风按钮开始一轮录音；
    - 打字：在底部输入框输入后按回车；
-   - 打断：说话时再点形象/麦克风会立即停止朗读并开始听；
+   - 打断：小黑朗读时，你只要持续说半句以上（约 0.45 秒、音量明显高于环境噪声），
+     它会立刻停下并转为倾听；说话时点形象/麦克风同样会立即停止朗读；
+   - 本地指令：不用联网也不花额度就能回答 ——「现在几点」「今天几号」「星期几」
+     「你能做什么」「你叫什么」「大模型配置」「智能体配置」；
    - 退下：说「退下 / 休息吧 / 不聊了」，或按 Esc / 点右上角 ✕ 隐藏到托盘；
    - 拖动：按住窗口任意空白处或形象可移动位置；
    - 右键：窗口内右键或托盘右键可打开「大模型配置 / 智能体配置 / 退出」。

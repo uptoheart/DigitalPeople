@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import threading
+import time
 
 from PyQt6.QtCore import (
     QEasingCurve,
@@ -42,6 +43,7 @@ from . import llm
 from .avatar import AvatarWidget
 from .config import AppConfig
 from .dialogs import AgentConfigDialog, ModelConfigDialog
+from .intent import IntentResult, match_intent
 from .speech import AudioWorker, TTSWorker, is_quit_phrase, is_wake_phrase
 
 APP_QSS = """
@@ -140,6 +142,8 @@ class XiaoHeiWindow(QWidget):
         self._listen_after_tts = False
         self._hide_after_tts = False
         self._awake = False
+        self._tts_speaking = False
+        self._tts_started_at = 0.0
         self._drag_origin = None
         self._fade = None
         self._type_timer = QTimer(self)
@@ -281,6 +285,7 @@ class XiaoHeiWindow(QWidget):
         self.audio = AudioWorker()
         self.audio.wake_detected.connect(self._on_wake_signal)
         self.audio.utterance_ready.connect(self._on_utterance)
+        self.audio.speech_detected.connect(self._on_barge_in)
         self.audio.listen_timeout.connect(self._on_listen_timeout)
         self.audio.level_changed.connect(self.avatar.set_level)
         self.audio.status.connect(self._on_audio_status)
@@ -390,6 +395,10 @@ class XiaoHeiWindow(QWidget):
         self.tts.stop_speaking()
         self._listen_after_tts = False
         self.audio.set_mode("idle")
+        intent = match_intent(text, self.cfg)
+        if intent is not None:
+            self._reply_local(text, intent)
+            return
         self._busy = True
         self.send_btn.setEnabled(False)
         self.status.setText("小黑正在想…")
@@ -449,6 +458,24 @@ class XiaoHeiWindow(QWidget):
             self._listen_after_tts = True
             self.tts.enqueue(payload)
 
+    def _reply_local(self, user_text: str, intent: IntentResult) -> None:
+        """本地意图命中：不请求大模型，直接显示并朗读。"""
+        short = user_text if len(user_text) <= 60 else user_text[:60] + "…"
+        self.user_label.setText("你说：" + short)
+        self.history.append({"role": "user", "content": user_text})
+        self.history.append({"role": "assistant", "content": intent.text})
+        if len(self.history) > self.cfg.memory_turns * 2:
+            self.history = self.history[-self.cfg.memory_turns * 2:]
+        self.vtype(intent.text)
+        self.status.setText("小黑正在说…")
+        self.avatar.set_state("speaking")
+        self._listen_after_tts = intent.action == "none"
+        self.tts.enqueue(self._clean_for_speech(intent.text))
+        if intent.action == "open_model":
+            QTimer.singleShot(500, self.open_model_config)
+        elif intent.action == "open_agent":
+            QTimer.singleShot(500, self.open_agent_config)
+
     def _goodbye(self) -> None:
         self.tts.stop_speaking()
         self.audio.set_mode("wake")
@@ -471,12 +498,15 @@ class XiaoHeiWindow(QWidget):
 
     # ------------------------------------------------------------- TTS
     def _on_tts_started(self, text: str) -> None:
+        self._tts_speaking = True
+        self._tts_started_at = time.monotonic()
         if not self._awake:
             return
         self.avatar.set_state("speaking")
         self.status.setText("小黑正在说…")
 
     def _on_tts_finished(self) -> None:
+        self._tts_speaking = False
         if self._hide_after_tts:
             self._hide_after_tts = False
             QTimer.singleShot(320, self.hide_to_tray)
@@ -490,6 +520,7 @@ class XiaoHeiWindow(QWidget):
             self.avatar.set_state("idle")
 
     def _on_tts_failed(self, message: str) -> None:
+        self._tts_speaking = False
         self.hint.setText(message)
         self.hint.setStyleSheet("color:#ff8a95;font-size:10px;")
         if self._listen_after_tts:
@@ -498,6 +529,19 @@ class XiaoHeiWindow(QWidget):
         elif self._hide_after_tts:
             self._hide_after_tts = False
             self.hide_to_tray()
+
+    def _on_barge_in(self) -> None:
+        """朗读期间检测到用户持续说话：立刻闭嘴，转为倾听。"""
+        if not self._awake or self._busy or not self._tts_speaking:
+            return
+        if time.monotonic() - self._tts_started_at < 0.8:
+            return
+        self._tts_speaking = False
+        self.tts.stop_speaking()
+        # 朗读线程收尾时还会发一次 speak_finished，这里保持 True 让它重新确认倾听态。
+        self._listen_after_tts = True
+        self._hide_after_tts = False
+        self._start_listening()
 
     def _start_listening(self) -> None:
         if not self._awake:

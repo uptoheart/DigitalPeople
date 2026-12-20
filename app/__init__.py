@@ -1,1 +1,1 @@
-__all__ = ["config", "llm", "speech", "avatar", "dialogs", "window", "tray"]
+__all__ = ["config", "llm", "speech", "avatar", "intent", "dialogs", "window", "tray"]
