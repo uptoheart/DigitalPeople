@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
 import re
@@ -15,15 +16,19 @@ from typing import Optional
 import numpy as np
 from PyQt6.QtCore import QThread, pyqtSignal
 
+from .config import barge_profile
+
 SAMPLE_RATE = 16000
 BLOCK_FRAMES = 1600  # 100ms
+
+log = logging.getLogger("xiaohei")
 
 WAKE_WORDS = ("小黑小黑", "小嘿小嘿", "小黑小嘿", "小嘿小黑", "你好小黑", "小黑你好")
 WAKE_TOKENS = ("小黑", "小嘿", "晓黑")
 
 QUIT_WORDS = ("退下", "退出", "再见", "拜拜", "关闭小黑", "休息吧", "先这样", "不聊了")
+STRONG_QUIT_WORDS = ("关闭小黑", "退下", "休息吧", "不聊了", "先这样")
 
-BARGE_RMS = 420.0  # 打断判定的最低音量
 BARGE_MIN_SECONDS = 0.45  # 需要连续说话的时长
 BARGE_COOLDOWN = 0.8  # 两次打断之间的最短间隔
 
@@ -167,6 +172,7 @@ class TTSWorker(QThread):
                     engine.say(chunk)
                     engine.runAndWait()
             except Exception as exc:  # pragma: no cover
+                log.warning("朗读失败：%s", exc)
                 self.failed.emit(f"朗读失败：{exc}")
             self.speak_finished.emit()
         with self._lock:
@@ -219,6 +225,10 @@ class AudioWorker(QThread):
         self._noise_floor = 180.0
         self._barge_start = 0.0
         self._last_barge = 0.0
+        self._barge_rms, self._barge_ratio = barge_profile(3)
+
+    def set_barge_sensitivity(self, level: int) -> None:
+        self._barge_rms, self._barge_ratio = barge_profile(level)
 
     def set_mode(self, mode: str) -> None:
         with self._mode_lock:
@@ -359,6 +369,7 @@ class AudioWorker(QThread):
                         self.set_mode("idle")
                         self.level_changed.emit(0.0)
                         if text:
+                            log.info("识别到提问：%s", text)
                             self.utterance_ready.emit(text)
                         else:
                             self.listen_timeout.emit()
@@ -377,7 +388,7 @@ class AudioWorker(QThread):
     def _track_barge_in(self, rms: float) -> None:
         """空闲模式下检测持续说话，用于朗读期间的「打断」判断。"""
         now = time.monotonic()
-        threshold = max(BARGE_RMS, self._noise_floor * 2.6)
+        threshold = max(self._barge_rms, self._noise_floor * self._barge_ratio)
         if rms <= threshold:
             self._barge_start = 0.0
             return
@@ -402,6 +413,7 @@ class AudioWorker(QThread):
         return True
 
     def _handle_wake(self, wake_rec, model) -> None:
+        log.info("检测到唤醒词")
         self.set_mode("idle")
         self.level_changed.emit(0.0)
         self.wake_detected.emit()

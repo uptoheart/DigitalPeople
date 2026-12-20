@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+import logging
 import re
 import threading
 import time
@@ -14,10 +16,12 @@ from PyQt6.QtCore import (
     QSize,
     Qt,
     QTimer,
+    QUrl,
     pyqtSignal,
 )
 from PyQt6.QtGui import (
     QColor,
+    QDesktopServices,
     QFont,
     QFontDatabase,
     QGuiApplication,
@@ -41,10 +45,35 @@ from PyQt6.QtWidgets import (
 
 from . import llm
 from .avatar import AvatarWidget
-from .config import AppConfig
+from .config import BARGE_LEVELS, AppConfig, save_config
 from .dialogs import AgentConfigDialog, ModelConfigDialog
 from .intent import IntentResult, match_intent
+from .logging_setup import LOG_DIR
 from .speech import AudioWorker, TTSWorker, is_quit_phrase, is_wake_phrase
+
+log = logging.getLogger("xiaohei")
+
+
+def _guard(func):
+    """界面回调兜底：任何未预期异常都只记日志并提示，不让整个程序退出。"""
+
+    @functools.wraps(func)
+    def wrapper(self, *args, **kwargs):
+        try:
+            return func(self, *args, **kwargs)
+        except Exception:
+            log.exception("界面回调异常：%s", func.__name__)
+            try:
+                self._busy = False
+                self.send_btn.setEnabled(True)
+                self.status.setText("刚刚出了点小状况，再说一次就好")
+                self.avatar.set_state("idle")
+                self.audio.set_mode("wake")
+            except Exception:
+                pass
+            return None
+
+    return wrapper
 
 APP_QSS = """
 QWidget#Root { background: transparent; }
@@ -103,6 +132,9 @@ def _ui_font(size: int, weight: int = 400) -> QFont:
 
 class _NullAudio:
     def set_mode(self, mode: str) -> None:
+        pass
+
+    def set_barge_sensitivity(self, level: int) -> None:
         pass
 
     def current_mode(self) -> str:
@@ -283,6 +315,7 @@ class XiaoHeiWindow(QWidget):
         self.tts.start()
 
         self.audio = AudioWorker()
+        self.audio.set_barge_sensitivity(self.cfg.barge_sensitivity)
         self.audio.wake_detected.connect(self._on_wake_signal)
         self.audio.utterance_ready.connect(self._on_utterance)
         self.audio.speech_detected.connect(self._on_barge_in)
@@ -292,13 +325,16 @@ class XiaoHeiWindow(QWidget):
         self.audio.failed.connect(self._on_audio_failed)
         self.audio.start()
 
+    @_guard
     def _on_audio_status(self, text: str) -> None:
         if not self._awake:
             return
         if self.audio.current_mode() == "wake":
             self.status.setText(text)
 
+    @_guard
     def _on_audio_failed(self, message: str) -> None:
+        log.warning("语音功能不可用：%s", message)
         self.status.setText("语音不可用，打字也能聊")
         self.hint.setText(message)
         self.hint.setStyleSheet("color:#ff8a95;font-size:10px;")
@@ -329,6 +365,7 @@ class XiaoHeiWindow(QWidget):
 
     def wake(self) -> None:
         """语音或任务栏触发：出现在屏幕中央并回应「我来了」。"""
+        log.info("唤醒小黑")
         self._awake = True
         self._hide_after_tts = False
         self._listen_after_tts = False
@@ -350,6 +387,7 @@ class XiaoHeiWindow(QWidget):
         self._listen_after_tts = True
         self.tts.enqueue("我来了")
 
+    @_guard
     def _on_wake_signal(self) -> None:
         self.greeting_signal.emit()
 
@@ -383,7 +421,9 @@ class XiaoHeiWindow(QWidget):
         self.status.setText("我在听，请说…")
 
     # ------------------------------------------------------------- 对话
+    @_guard
     def _handle_user_text(self, text: str) -> None:
+        log.info("用户输入：%s", text)
         if is_wake_phrase(text):
             self.wake()
             return
@@ -422,11 +462,15 @@ class XiaoHeiWindow(QWidget):
             if str(exc) == "NO_KEY":
                 self.llm_signal.emit("nokey", "")
             else:
+                log.warning("大模型调用失败：%s", exc)
                 self.llm_signal.emit("error", str(exc))
         except Exception as exc:  # pragma: no cover
+            log.exception("大模型线程异常")
             self.llm_signal.emit("error", f"出了点小意外：{exc}")
 
+    @_guard
     def _on_llm_result(self, kind: str, payload: str) -> None:
+        log.info("大模型返回：%s，长度 %d", kind, len(payload or ""))
         if not self._awake:
             self._busy = False
             self.send_btn.setEnabled(True)
@@ -476,7 +520,9 @@ class XiaoHeiWindow(QWidget):
         elif intent.action == "open_agent":
             QTimer.singleShot(500, self.open_agent_config)
 
+    @_guard
     def _goodbye(self) -> None:
+        log.info("进入休眠，收回托盘")
         self.tts.stop_speaking()
         self.audio.set_mode("wake")
         self.status.setText("好的，我在任务栏待命")
@@ -486,9 +532,11 @@ class XiaoHeiWindow(QWidget):
         self._hide_after_tts = True
         self.tts.enqueue("好呀，我先休息一下。想我了就喊小黑小黑。")
 
+    @_guard
     def _on_utterance(self, text: str) -> None:
         self._handle_user_text(text)
 
+    @_guard
     def _on_listen_timeout(self) -> None:
         if not self._awake:
             return
@@ -497,6 +545,7 @@ class XiaoHeiWindow(QWidget):
         self.status.setText("我在这儿，需要我时再喊「小黑小黑」")
 
     # ------------------------------------------------------------- TTS
+    @_guard
     def _on_tts_started(self, text: str) -> None:
         self._tts_speaking = True
         self._tts_started_at = time.monotonic()
@@ -505,6 +554,7 @@ class XiaoHeiWindow(QWidget):
         self.avatar.set_state("speaking")
         self.status.setText("小黑正在说…")
 
+    @_guard
     def _on_tts_finished(self) -> None:
         self._tts_speaking = False
         if self._hide_after_tts:
@@ -519,8 +569,10 @@ class XiaoHeiWindow(QWidget):
         else:
             self.avatar.set_state("idle")
 
+    @_guard
     def _on_tts_failed(self, message: str) -> None:
         self._tts_speaking = False
+        log.error("语音合成异常：%s", message)
         self.hint.setText(message)
         self.hint.setStyleSheet("color:#ff8a95;font-size:10px;")
         if self._listen_after_tts:
@@ -568,6 +620,7 @@ class XiaoHeiWindow(QWidget):
         self.reply_label.setText("")
         self._type_timer.start(24)
 
+    @_guard
     def _type_tick(self) -> None:
         if self._type_pos >= len(self._type_full):
             self._type_timer.stop()
@@ -576,10 +629,41 @@ class XiaoHeiWindow(QWidget):
         self.reply_label.setText(self._type_full[: self._type_pos] + ("▍" if self._type_pos < len(self._type_full) else ""))
 
     # ------------------------------------------------------------- 配置
-    def _show_settings_menu(self) -> None:
-        menu = QMenu(self)
+    def _fill_common_actions(self, menu: QMenu) -> None:
         menu.addAction("大模型配置", self.open_model_config)
         menu.addAction("智能体配置", self.open_agent_config)
+        barge = menu.addMenu("打断灵敏度")
+        for level in sorted(BARGE_LEVELS):
+            label = BARGE_LEVELS[level][0]
+            mark = "●" if level == self.cfg.barge_sensitivity else "　"
+            action = barge.addAction(f"{mark} {label}")
+            action.triggered.connect(
+                lambda _checked=False, value=level: self.set_barge_sensitivity(value)
+            )
+        menu.addAction("打开日志目录", self.open_log_dir)
+
+    def set_barge_sensitivity(self, level: int) -> None:
+        self.cfg.barge_sensitivity = max(1, min(5, int(level)))
+        try:
+            self.audio.set_barge_sensitivity(self.cfg.barge_sensitivity)
+        except Exception:
+            pass
+        save_config(self.cfg)
+        log.info("打断灵敏度调整为 %s", self.cfg.barge_sensitivity)
+        self.status.setText(f"打断灵敏度：{BARGE_LEVELS[self.cfg.barge_sensitivity][0]}")
+
+    def open_log_dir(self) -> None:
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(LOG_DIR)))
+            log.info("打开日志目录：%s", LOG_DIR)
+        except Exception:
+            log.exception("打开日志目录失败")
+            self.hint.setText(f"日志位置：{LOG_DIR}")
+
+    def _show_settings_menu(self) -> None:
+        menu = QMenu(self)
+        self._fill_common_actions(menu)
         menu.addSeparator()
         menu.addAction("隐藏小黑", self.hide_to_tray)
         menu.exec(self.settings_btn.mapToGlobal(QPoint(0, self.settings_btn.height() + 6)))
@@ -588,8 +672,7 @@ class XiaoHeiWindow(QWidget):
         menu = QMenu(self)
         menu.addAction("唤醒小黑", self.wake)
         menu.addSeparator()
-        menu.addAction("大模型配置", self.open_model_config)
-        menu.addAction("智能体配置", self.open_agent_config)
+        self._fill_common_actions(menu)
         menu.addSeparator()
         menu.addAction("隐藏小黑", self.hide_to_tray)
         menu.addAction("退出", lambda: QApplication.quit())

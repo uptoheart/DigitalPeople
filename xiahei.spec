@@ -27,6 +27,7 @@ hiddenimports += [
     "app.dialogs",
     "app.intent",
     "app.llm",
+    "app.logging_setup",
     "app.speech",
     "app.tray",
     "app.window",

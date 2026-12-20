@@ -131,6 +131,23 @@ TONE_PROMPTS = {
     "专业严谨": "语气专业严谨，用词准确，逻辑清晰。",
 }
 
+# 打断灵敏度：档位 -> (菜单文案, 最低音量, 噪声底倍数)
+BARGE_LEVELS = {
+    1: ("最灵敏（小声也能打断）", 290.0, 1.9),
+    2: ("较灵敏", 350.0, 2.2),
+    3: ("标准", 420.0, 2.6),
+    4: ("较迟钝", 520.0, 3.2),
+    5: ("最迟钝（外放不易自激）", 680.0, 4.2),
+}
+
+
+def barge_profile(level: int) -> tuple:
+    """把灵敏度档位换算成 (最低音量, 噪声底倍数)。"""
+    try:
+        return BARGE_LEVELS[max(1, min(5, int(level)))][1:]
+    except Exception:
+        return BARGE_LEVELS[3][1:]
+
 
 @dataclass
 class ProviderConfig:
@@ -152,6 +169,7 @@ class AppConfig:
     user_title: str = "你"
     tone: str = "温和亲切"
     memory_turns: int = 8
+    barge_sensitivity: int = 3
 
     def provider(self, provider_id: str | None = None) -> ProviderConfig:
         target = provider_id or self.active_provider
@@ -191,6 +209,7 @@ class AppConfig:
             "user_title": self.user_title,
             "tone": self.tone,
             "memory_turns": self.memory_turns,
+            "barge_sensitivity": self.barge_sensitivity,
         }
 
     @classmethod
@@ -239,6 +258,10 @@ class AppConfig:
             cfg.memory_turns = max(1, min(20, int(data.get("memory_turns", 8))))
         except Exception:
             cfg.memory_turns = 8
+        try:
+            cfg.barge_sensitivity = max(1, min(5, int(data.get("barge_sensitivity", 3))))
+        except Exception:
+            cfg.barge_sensitivity = 3
         return cfg
 
 

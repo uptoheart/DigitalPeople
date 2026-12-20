@@ -76,6 +76,8 @@ class TrayController(QObject):
         model_action.triggered.connect(window.open_model_config)
         agent_action = menu.addAction("智能体配置")
         agent_action.triggered.connect(window.open_agent_config)
+        log_action = menu.addAction("打开日志目录")
+        log_action.triggered.connect(window.open_log_dir)
         menu.addSeparator()
         hide_action = menu.addAction("隐藏小黑")
         hide_action.triggered.connect(window.hide_to_tray)

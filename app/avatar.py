@@ -56,6 +56,12 @@ class AvatarWidget(QWidget):
     def set_level(self, level: float) -> None:
         self._level = max(0.0, min(1.0, float(level)))
 
+    def _voice(self) -> float:
+        """当前说话力度：优先取真实麦克风音量，无音频输入时用模拟值兜底。"""
+        if self._level > 0.02:
+            return self._level
+        return 0.45 + 0.32 * math.sin(self._phase * 6.0)
+
     # ---------------------------------------------------------------- timer
     def _tick(self) -> None:
         self._phase += 0.05
@@ -67,7 +73,8 @@ class AvatarWidget(QWidget):
                 self._blink = 1.0
                 self._next_blink = random.uniform(2.4, 5.2)
         if self._speaking:
-            self._mouth = (self._mouth + 0.35) % (math.pi * 2)
+            speed = 0.16 + 0.62 * self._voice()
+            self._mouth = (self._mouth + speed) % (math.pi * 2)
         else:
             self._mouth *= 0.85
         self.update()
@@ -277,9 +284,10 @@ class AvatarWidget(QWidget):
         painter.setPen(QPen(QColor(accent.red(), accent.green(), accent.blue(), 210), 3.4))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         if self._speaking:
-            open_amt = 0.45 + 0.55 * abs(math.sin(self._mouth))
-            mouth_h = 4 + 16 * open_amt
-            mouth_w = 26 - 6 * open_amt
+            voice = 0.22 + 0.78 * self._voice()
+            open_amt = (0.30 + 0.70 * abs(math.sin(self._mouth))) * voice
+            mouth_h = 4 + 20 * open_amt
+            mouth_w = 27 - 9 * open_amt
             grad = QLinearGradient(0, 30, 0, 30 + mouth_h)
             grad.setColorAt(0.0, QColor(255, 150, 190, 235))
             grad.setColorAt(1.0, QColor(255, 84, 140, 210))

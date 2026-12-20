@@ -144,6 +144,19 @@ def Qt_high_dpi_policy():
 
 def main() -> int:
     _prepare_console()
+    from app.logging_setup import setup_logging
+
+    log = setup_logging()
+    try:
+        return _dispatch()
+    except SystemExit:
+        raise
+    except BaseException:
+        log.exception("主流程异常退出")
+        raise
+
+
+def _dispatch() -> int:
     args = sys.argv[1:]
     if "--preview" in args:
         return _run_preview()
