@@ -25,6 +25,7 @@ hiddenimports += [
     "app.avatar",
     "app.config",
     "app.dialogs",
+    "app.intent",
     "app.llm",
     "app.speech",
     "app.tray",
