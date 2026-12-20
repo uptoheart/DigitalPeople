@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# PyInstaller 产物
+build/
+dist/
+*.manifest
+
+# 运行时输出
+run.out
+run.err
+*.log
+
+# 语音模型压缩包（模型目录已入库，压缩包不需要）
+models/*.zip
